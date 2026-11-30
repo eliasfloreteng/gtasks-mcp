@@ -69,6 +69,7 @@ function toTask(t: tasks_v1.Schema$Task): Task {
     hidden: t.hidden ? true : undefined,
     assignedFrom: t.assignmentInfo?.surfaceType ?? undefined,
     assignedLink: t.assignmentInfo?.linkToTask ?? undefined,
+    links: t.links?.length ? t.links : undefined,
     children: [],
   };
 }

@@ -10,3 +10,4 @@ services:
     volumes:
       - ./tokens.json:/app/tokens.json
       - ./.env:/app/.env
+      - ./backups:/app/backups

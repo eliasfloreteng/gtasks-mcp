@@ -2,6 +2,7 @@
 .gitignore
 .env
 tokens.json
+backups
 node_modules
 dist
 *.log

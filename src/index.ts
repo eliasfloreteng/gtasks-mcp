@@ -15,6 +15,7 @@ import {
   listTaskLists,
 } from "./tasks.js";
 import { buildMcpServer } from "./mcp.js";
+import { listBackups, startBackupSchedule } from "./backup.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
 
@@ -112,10 +113,13 @@ async function handleAuthCallback(url: URL, res: http.ServerResponse): Promise<v
 async function handleIndex(res: http.ServerResponse): Promise<void> {
   const authed = await loadStoredTokens();
   const status = authed ? "linked to Google" : "NOT linked to Google";
+  const [latestBackup] = await listBackups().catch(() => []);
+  const backup = latestBackup ? latestBackup.takenAt.toISOString() : "none yet";
   const body = `<!doctype html><meta charset="utf-8"><title>gtasks-mcp</title>
 <body style="font-family:system-ui;padding:2rem;max-width:40rem;line-height:1.5">
 <h2>gtasks-mcp</h2>
 <p><b>Status:</b> ${status}.</p>
+<p><b>Last backup:</b> ${backup}</p>
 ${authed ? "" : `<p><a href="/auth/start">→ Authorize with Google</a> (one time).</p>`}
 <p>REST: <code>GET /tasks</code> &middot; <code>GET /lists</code> (Authorization: Bearer &lt;API_KEY&gt;)</p>
 <p>MCP (SSE): <code>http://localhost:${PORT}/mcp/&lt;API_KEY&gt;/sse</code></p>
@@ -201,6 +205,7 @@ async function router(req: http.IncomingMessage, res: http.ServerResponse): Prom
 async function main(): Promise<void> {
   const { key, generated } = await loadOrCreateApiKey();
   await loadStoredTokens().catch(() => false);
+  startBackupSchedule();
 
   const server = http.createServer((req, res) => {
     router(req, res).catch((err) => {

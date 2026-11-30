@@ -18,6 +18,8 @@ export interface Task {
   assignedFrom?: string;
   /** Link to the originating Doc or Chat space for assigned tasks. */
   assignedLink?: string;
+  /** Read-only links Google attached, e.g. the Gmail message a task was created from. */
+  links?: { type?: string; description?: string; link?: string }[];
   children: Task[];
 }
 

@@ -148,6 +148,16 @@ Resources:
 - `gtasks://lists`
 - `gtasks://lists/{listId}/tasks`
 
+## Backups
+
+The server writes a JSON snapshot of every list and task, including completed, hidden and assigned tasks, to `./backups/` every 24 hours. The first one is written at startup if none is recent enough. Files are named `tasks-<UTC timestamp>.json`, have the same shape as `GET /tasks`, and the newest 30 are kept. Deleted tasks are left out, because Google keeps those and `restore_task` can bring them back. The status page at `/` shows when the last backup was taken.
+
+Configure it in `.env`:
+
+- `BACKUP_INTERVAL_HOURS` (default `24`, `0` disables backups)
+- `BACKUP_KEEP` (default `30`)
+- `BACKUP_DIR` (default `./backups`)
+
 ## Files in this repo
 
 | Path             | Tracked? | Purpose                              |
@@ -156,6 +166,7 @@ Resources:
 | `.env.example`   | yes      | Template                             |
 | `.env`           | **no**   | Your `GOOGLE_*` + `API_KEY`          |
 | `tokens.json`    | **no**   | Google refresh token (mode 0600)     |
+| `backups/`       | **no**   | Daily JSON snapshots of your tasks   |
 
 ## Revoking access
 

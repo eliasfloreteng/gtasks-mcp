@@ -2,6 +2,7 @@ node_modules/
 dist/
 .env
 tokens.json
+backups/
 *.log
 .DS_Store
 compose.override.yaml
