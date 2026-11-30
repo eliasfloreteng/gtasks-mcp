@@ -51,7 +51,7 @@ async function handleRestTasks(url: URL, res: http.ServerResponse): Promise<void
   try {
     const auth = await getAuthedClient();
     const includeCompleted = url.searchParams.get("include_completed") === "true";
-    const grouped = await getGroupedTasks(auth, includeCompleted);
+    const grouped = await getGroupedTasks(auth, { includeCompleted });
     if (url.searchParams.get("format") === "markdown") {
       sendText(res, 200, formatGroupedTasksMarkdown(grouped), "text/markdown; charset=utf-8");
     } else {

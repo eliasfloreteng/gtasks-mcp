@@ -1,6 +1,6 @@
 import { google, tasks_v1 } from "googleapis";
 import type { OAuth2Client } from "google-auth-library";
-import type { GroupedTasks, Task, TaskListGroup } from "./types.js";
+import type { GroupedTasks, Task, TaskFilters, TaskListGroup } from "./types.js";
 
 function tasksApi(auth: OAuth2Client): tasks_v1.Tasks {
   return google.tasks({ version: "v1", auth });
@@ -24,20 +24,27 @@ export async function listTaskLists(auth: OAuth2Client): Promise<TaskListInfo[]>
 async function listAllTasksInList(
   auth: OAuth2Client,
   tasklistId: string,
-  includeCompleted: boolean,
-  dueRange: { dueMin?: string; dueMax?: string } = {},
+  filters: TaskFilters = {},
 ): Promise<tasks_v1.Schema$Task[]> {
   const api = tasksApi(auth);
+  // A completion-date window only makes sense over completed tasks. Tasks
+  // completed in Google's own apps are also hidden, so both flags are needed.
+  const showCompleted = filters.includeCompleted || !!filters.completedMin || !!filters.completedMax;
   const out: tasks_v1.Schema$Task[] = [];
   let pageToken: string | undefined;
   do {
     const res = await api.tasks.list({
       tasklist: tasklistId,
       maxResults: 100,
-      showCompleted: includeCompleted,
-      showHidden: includeCompleted,
-      dueMin: dueRange.dueMin,
-      dueMax: dueRange.dueMax,
+      showCompleted,
+      showHidden: showCompleted,
+      showAssigned: filters.includeAssigned ?? false,
+      showDeleted: filters.includeDeleted ?? false,
+      dueMin: filters.dueMin,
+      dueMax: filters.dueMax,
+      completedMin: filters.completedMin,
+      completedMax: filters.completedMax,
+      updatedMin: filters.updatedMin,
       pageToken,
     });
     out.push(...(res.data.items ?? []));
@@ -56,6 +63,12 @@ function toTask(t: tasks_v1.Schema$Task): Task {
     completed: t.completed ?? undefined,
     parent: t.parent ?? undefined,
     position: t.position ?? "",
+    updated: t.updated ?? undefined,
+    webViewLink: t.webViewLink ?? undefined,
+    deleted: t.deleted ? true : undefined,
+    hidden: t.hidden ? true : undefined,
+    assignedFrom: t.assignmentInfo?.surfaceType ?? undefined,
+    assignedLink: t.assignmentInfo?.linkToTask ?? undefined,
     children: [],
   };
 }
@@ -85,9 +98,9 @@ function buildHierarchy(flat: tasks_v1.Schema$Task[]): Task[] {
 export async function getTasksInList(
   auth: OAuth2Client,
   tasklistId: string,
-  includeCompleted = false,
+  filters: TaskFilters = {},
 ): Promise<Task[]> {
-  const flat = await listAllTasksInList(auth, tasklistId, includeCompleted);
+  const flat = await listAllTasksInList(auth, tasklistId, filters);
   return buildHierarchy(flat);
 }
 
@@ -96,11 +109,8 @@ export async function getTask(auth: OAuth2Client, tasklistId: string, taskId: st
   return toTask(res.data);
 }
 
-export interface SearchOptions {
+export interface SearchOptions extends TaskFilters {
   query?: string;
-  dueMin?: string;
-  dueMax?: string;
-  includeCompleted?: boolean;
 }
 
 export interface TaskMatch extends Omit<Task, "children"> {
@@ -109,19 +119,17 @@ export interface TaskMatch extends Omit<Task, "children"> {
 }
 
 /**
- * Case-insensitive substring search over titles and notes in every list,
- * optionally restricted to a due-date window (RFC 3339, inclusive min,
- * exclusive max, filtered server-side by Google).
+ * Case-insensitive substring search over titles and notes in every list.
+ * Date filters are applied server-side by Google; the text match locally,
+ * since the API has no text search.
  */
 export async function searchTasks(auth: OAuth2Client, opts: SearchOptions): Promise<TaskMatch[]> {
-  const needle = opts.query?.trim().toLowerCase();
+  const { query, ...filters } = opts;
+  const needle = query?.trim().toLowerCase();
   const lists = await listTaskLists(auth);
   const perList = await Promise.all(
     lists.map(async (l) => {
-      const flat = await listAllTasksInList(auth, l.id, opts.includeCompleted ?? false, {
-        dueMin: opts.dueMin,
-        dueMax: opts.dueMax,
-      });
+      const flat = await listAllTasksInList(auth, l.id, filters);
       return flat
         .filter((t) => t.id && t.title)
         .filter(
@@ -196,6 +204,16 @@ export async function updateTask(
   return toTask(res.data);
 }
 
+/** Undeletes a task (deleted tasks stay retrievable with includeDeleted). */
+export async function restoreTask(auth: OAuth2Client, tasklistId: string, taskId: string): Promise<Task> {
+  const res = await tasksApi(auth).tasks.patch({
+    tasklist: tasklistId,
+    task: taskId,
+    requestBody: { deleted: false },
+  });
+  return toTask(res.data);
+}
+
 export async function deleteTask(auth: OAuth2Client, tasklistId: string, taskId: string): Promise<void> {
   await tasksApi(auth).tasks.delete({ tasklist: tasklistId, task: taskId });
 }
@@ -256,12 +274,12 @@ export async function deleteTaskList(auth: OAuth2Client, tasklistId: string): Pr
 
 export async function getGroupedTasks(
   auth: OAuth2Client,
-  includeCompleted = false,
+  filters: TaskFilters = {},
 ): Promise<GroupedTasks> {
   const lists = await listTaskLists(auth);
   const groups = await Promise.all(
     lists.map(async (l): Promise<TaskListGroup> => {
-      const tasks = await getTasksInList(auth, l.id, includeCompleted);
+      const tasks = await getTasksInList(auth, l.id, filters);
       return { id: l.id, title: l.title, updated: l.updated, tasks };
     }),
   );
@@ -277,7 +295,8 @@ function formatDue(due: string | undefined): string {
 function renderTask(t: Task, depth: number): string {
   const indent = "  ".repeat(depth);
   const box = t.status === "completed" ? "[x]" : "[ ]";
-  let line = `${indent}- ${box} ${t.title}${formatDue(t.due)}`;
+  const deleted = t.deleted ? " _(deleted)_" : "";
+  let line = `${indent}- ${box} ${t.title}${formatDue(t.due)}${deleted}`;
   if (t.notes) {
     const noteIndent = "  ".repeat(depth + 1);
     const notes = t.notes

@@ -3,6 +3,7 @@ import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import type { OAuth2Client } from "google-auth-library";
 import { z } from "zod";
 import { getAuthedClient, NotAuthenticatedError } from "./auth.js";
+import type { TaskFilters } from "./types.js";
 import {
   clearCompletedTasks,
   createTask,
@@ -16,6 +17,7 @@ import {
   listTaskLists,
   moveTask,
   renameTaskList,
+  restoreTask,
   searchTasks,
   updateTask,
 } from "./tasks.js";
@@ -73,12 +75,54 @@ const includeCompleted = z
   .boolean()
   .optional()
   .describe("If true, include completed/hidden tasks. Defaults to false.");
+const includeAssigned = z
+  .boolean()
+  .optional()
+  .describe("If true, include tasks assigned to the user from Google Docs or Chat spaces. Defaults to false.");
 const dueDate = (what: string) =>
   z
     .string()
     .describe(
       `${what} as an RFC 3339 timestamp, e.g. "2026-05-30T00:00:00.000Z". Google Tasks records only the date portion.`,
     );
+const timestamp = (what: string) => z.string().describe(`${what} as an RFC 3339 timestamp.`);
+
+/** Server-side filters shared by get_tasks_in_list and search_tasks. */
+const filterShape = {
+  include_completed: includeCompleted,
+  include_assigned: includeAssigned,
+  include_deleted: z
+    .boolean()
+    .optional()
+    .describe("If true, include deleted tasks (marked `deleted: true`); use restore_task to bring one back."),
+  due_min: dueDate("Only tasks due on or after this date,").optional(),
+  due_max: dueDate("Only tasks due before this date,").optional(),
+  completed_min: timestamp("Only tasks completed at or after this time (implies include_completed),").optional(),
+  completed_max: timestamp("Only tasks completed before this time (implies include_completed),").optional(),
+  updated_min: timestamp("Only tasks modified at or after this time,").optional(),
+};
+
+function toFilters(args: {
+  include_completed?: boolean;
+  include_assigned?: boolean;
+  include_deleted?: boolean;
+  due_min?: string;
+  due_max?: string;
+  completed_min?: string;
+  completed_max?: string;
+  updated_min?: string;
+}): TaskFilters {
+  return {
+    includeCompleted: args.include_completed,
+    includeAssigned: args.include_assigned,
+    includeDeleted: args.include_deleted,
+    dueMin: args.due_min,
+    dueMax: args.due_max,
+    completedMin: args.completed_min,
+    completedMax: args.completed_max,
+    updatedMin: args.updated_min,
+  };
+}
 
 export function buildMcpServer(): McpServer {
   const server = new McpServer(
@@ -90,7 +134,7 @@ export function buildMcpServer(): McpServer {
       },
       instructions:
         "Access to the user's Google Tasks. To read: `list_tasks` for everything grouped by list, `list_task_lists` for list metadata, `get_tasks_in_list` for one list, `get_task` for one task, `search_tasks` to find tasks by text or due date. " +
-        "Tools marked destructive (add_task, update_task, complete_task, delete_task, move_task, clear_completed_tasks, create_task_list, rename_task_list, delete_task_list) change the user's data: only use them when the user explicitly asks for that change, and never to tidy up or reorganize on your own.",
+        "Tools marked destructive (add_task, update_task, complete_task, delete_task, restore_task, move_task, clear_completed_tasks, create_task_list, rename_task_list, delete_task_list) change the user's data: only use them when the user explicitly asks for that change, and never to tidy up or reorganize on your own.",
     },
   );
 
@@ -102,12 +146,15 @@ export function buildMcpServer(): McpServer {
       title: "List all Google Tasks grouped by list",
       description:
         "Returns every task in every Google Tasks list owned by the authenticated user, grouped by list and with subtasks nested under their parent. Returns both a markdown rendering and a JSON payload.",
-      inputSchema: { include_completed: includeCompleted },
+      inputSchema: { include_completed: includeCompleted, include_assigned: includeAssigned },
       annotations: READ_ONLY,
     },
-    ({ include_completed }) =>
+    ({ include_completed, include_assigned }) =>
       withAuth(async (auth) => {
-        const grouped = await getGroupedTasks(auth, include_completed ?? false);
+        const grouped = await getGroupedTasks(auth, {
+          includeCompleted: include_completed,
+          includeAssigned: include_assigned,
+        });
         return {
           content: [textBlock(formatGroupedTasksMarkdown(grouped)), textBlock(JSON.stringify(grouped, null, 2))],
         };
@@ -129,12 +176,13 @@ export function buildMcpServer(): McpServer {
     "get_tasks_in_list",
     {
       title: "Get tasks in a single Google Tasks list",
-      description: "Returns the tasks (with subtasks nested) in a single list by id.",
-      inputSchema: { list_id: listId, include_completed: includeCompleted },
+      description:
+        "Returns the tasks (with subtasks nested) in a single list by id, optionally filtered by due, completion or modification date.",
+      inputSchema: { list_id: listId, ...filterShape },
       annotations: READ_ONLY,
     },
-    ({ list_id, include_completed }) =>
-      withAuth(async (auth) => jsonResult(await getTasksInList(auth, list_id, include_completed ?? false))),
+    ({ list_id, ...filters }) =>
+      withAuth(async (auth) => jsonResult(await getTasksInList(auth, list_id, toFilters(filters)))),
   );
 
   server.registerTool(
@@ -153,21 +201,14 @@ export function buildMcpServer(): McpServer {
     {
       title: "Search Google Tasks",
       description:
-        "Finds tasks across all lists whose title or notes contain `query` (case-insensitive), optionally limited to a due-date window. Each match includes its list id and title. Omit `query` to filter by due date only.",
+        "Finds tasks across all lists whose title or notes contain `query` (case-insensitive), optionally filtered by due, completion or modification date. Each match includes its list id and title. Omit `query` to filter by date only, e.g. completed_min for \"what did I finish this week\".",
       inputSchema: {
         query: z.string().optional().describe("Text to look for in task titles and notes."),
-        due_min: dueDate("Only tasks due on or after this date,").optional(),
-        due_max: dueDate("Only tasks due before this date,").optional(),
-        include_completed: includeCompleted,
+        ...filterShape,
       },
       annotations: READ_ONLY,
     },
-    ({ query, due_min, due_max, include_completed }) =>
-      withAuth(async (auth) =>
-        jsonResult(
-          await searchTasks(auth, { query, dueMin: due_min, dueMax: due_max, includeCompleted: include_completed }),
-        ),
-      ),
+    ({ query, ...filters }) => withAuth(async (auth) => jsonResult(await searchTasks(auth, { query, ...toFilters(filters) }))),
   );
 
   // ── Write tools (destructive) ────────────────────────────────────────────
@@ -250,6 +291,17 @@ export function buildMcpServer(): McpServer {
         await deleteTask(auth, list_id, task_id);
         return { content: [textBlock(`Deleted task ${task_id}.`)] };
       }),
+  );
+
+  server.registerTool(
+    "restore_task",
+    {
+      title: "Restore a deleted Google Task",
+      description: `${onlyWhenAsked("restore or undelete a task")} Brings back a deleted task; find it with include_deleted on get_tasks_in_list or search_tasks. Returns the restored task.`,
+      inputSchema: { list_id: listId, task_id: taskId },
+      annotations: writeAnnotations(true),
+    },
+    ({ list_id, task_id }) => withAuth(async (auth) => jsonResult(await restoreTask(auth, list_id, task_id))),
   );
 
   server.registerTool(
@@ -348,7 +400,7 @@ export function buildMcpServer(): McpServer {
     async (uri, variables) => {
       const auth = await getAuthedClient();
       const id = String(variables.listId);
-      const tasks = await getTasksInList(auth, id, false);
+      const tasks = await getTasksInList(auth, id);
       return {
         contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(tasks, null, 2) }],
       };

@@ -122,11 +122,13 @@ Or wire it into Claude Desktop's MCP config with the same URL.
 
 Read-only tools (`readOnlyHint: true`):
 
-- `list_tasks` — every task in every list, grouped (markdown + JSON).
+- `list_tasks` — `{ include_completed?, include_assigned? }`. Every task in every list, grouped (markdown + JSON).
 - `list_task_lists` — just the list metadata.
-- `get_tasks_in_list` — `{ list_id, include_completed? }`.
+- `get_tasks_in_list` — `{ list_id, ...filters }`.
 - `get_task` — `{ list_id, task_id }`.
-- `search_tasks` — `{ query?, due_min?, due_max?, include_completed? }`. Text match on title/notes across all lists.
+- `search_tasks` — `{ query?, ...filters }`. Text match on title/notes across all lists.
+
+Filters (all optional): `include_completed`, `include_assigned` (tasks assigned from Docs/Chat), `include_deleted`, `due_min`/`due_max`, `completed_min`/`completed_max` (imply `include_completed`), `updated_min`. Each task includes its `webViewLink` and `updated` time.
 
 Write tools (`destructiveHint: true`, only used when you ask):
 
@@ -134,6 +136,7 @@ Write tools (`destructiveHint: true`, only used when you ask):
 - `update_task` — `{ list_id, task_id, title?, notes?, due?, status? }`. Patches the given fields; `""` clears notes/due.
 - `complete_task` — `{ list_id, task_id }`.
 - `delete_task` — `{ list_id, task_id }`.
+- `restore_task` — `{ list_id, task_id }`. Undeletes a task (find it with `include_deleted`).
 - `move_task` — `{ list_id, task_id, parent?, previous?, destination_list_id? }`.
 - `clear_completed_tasks` — `{ list_id }`. Hides all completed tasks in the list.
 - `create_task_list` — `{ title }`.
