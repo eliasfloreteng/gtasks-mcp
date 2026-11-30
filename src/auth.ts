@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 const TOKENS_PATH = path.resolve(process.cwd(), "tokens.json");
-const SCOPES = ["https://www.googleapis.com/auth/tasks.readonly"];
+const SCOPES = ["https://www.googleapis.com/auth/tasks"];
 
 export class NotAuthenticatedError extends Error {
   constructor(public readonly authUrl: string) {

@@ -6,9 +6,9 @@ function tasksApi(auth: OAuth2Client): tasks_v1.Tasks {
   return google.tasks({ version: "v1", auth });
 }
 
-export async function listTaskLists(auth: OAuth2Client): Promise<{ id: string; title: string; updated?: string }[]> {
+export async function listTaskLists(auth: OAuth2Client): Promise<TaskListInfo[]> {
   const api = tasksApi(auth);
-  const out: { id: string; title: string; updated?: string }[] = [];
+  const out: TaskListInfo[] = [];
   let pageToken: string | undefined;
   do {
     const res = await api.tasklists.list({ maxResults: 100, pageToken });
@@ -25,6 +25,7 @@ async function listAllTasksInList(
   auth: OAuth2Client,
   tasklistId: string,
   includeCompleted: boolean,
+  dueRange: { dueMin?: string; dueMax?: string } = {},
 ): Promise<tasks_v1.Schema$Task[]> {
   const api = tasksApi(auth);
   const out: tasks_v1.Schema$Task[] = [];
@@ -35,6 +36,8 @@ async function listAllTasksInList(
       maxResults: 100,
       showCompleted: includeCompleted,
       showHidden: includeCompleted,
+      dueMin: dueRange.dueMin,
+      dueMax: dueRange.dueMax,
       pageToken,
     });
     out.push(...(res.data.items ?? []));
@@ -43,21 +46,25 @@ async function listAllTasksInList(
   return out;
 }
 
+function toTask(t: tasks_v1.Schema$Task): Task {
+  return {
+    id: t.id ?? "",
+    title: t.title ?? "",
+    notes: t.notes ?? undefined,
+    due: t.due ?? undefined,
+    status: (t.status === "completed" ? "completed" : "needsAction") as Task["status"],
+    completed: t.completed ?? undefined,
+    parent: t.parent ?? undefined,
+    position: t.position ?? "",
+    children: [],
+  };
+}
+
 function buildHierarchy(flat: tasks_v1.Schema$Task[]): Task[] {
   const byId = new Map<string, Task>();
   for (const t of flat) {
     if (!t.id || !t.title) continue;
-    byId.set(t.id, {
-      id: t.id,
-      title: t.title,
-      notes: t.notes ?? undefined,
-      due: t.due ?? undefined,
-      status: (t.status === "completed" ? "completed" : "needsAction") as Task["status"],
-      completed: t.completed ?? undefined,
-      parent: t.parent ?? undefined,
-      position: t.position ?? "",
-      children: [],
-    });
+    byId.set(t.id, toTask(t));
   }
   const roots: Task[] = [];
   for (const task of byId.values()) {
@@ -82,6 +89,169 @@ export async function getTasksInList(
 ): Promise<Task[]> {
   const flat = await listAllTasksInList(auth, tasklistId, includeCompleted);
   return buildHierarchy(flat);
+}
+
+export async function getTask(auth: OAuth2Client, tasklistId: string, taskId: string): Promise<Task> {
+  const res = await tasksApi(auth).tasks.get({ tasklist: tasklistId, task: taskId });
+  return toTask(res.data);
+}
+
+export interface SearchOptions {
+  query?: string;
+  dueMin?: string;
+  dueMax?: string;
+  includeCompleted?: boolean;
+}
+
+export interface TaskMatch extends Omit<Task, "children"> {
+  listId: string;
+  listTitle: string;
+}
+
+/**
+ * Case-insensitive substring search over titles and notes in every list,
+ * optionally restricted to a due-date window (RFC 3339, inclusive min,
+ * exclusive max, filtered server-side by Google).
+ */
+export async function searchTasks(auth: OAuth2Client, opts: SearchOptions): Promise<TaskMatch[]> {
+  const needle = opts.query?.trim().toLowerCase();
+  const lists = await listTaskLists(auth);
+  const perList = await Promise.all(
+    lists.map(async (l) => {
+      const flat = await listAllTasksInList(auth, l.id, opts.includeCompleted ?? false, {
+        dueMin: opts.dueMin,
+        dueMax: opts.dueMax,
+      });
+      return flat
+        .filter((t) => t.id && t.title)
+        .filter(
+          (t) =>
+            !needle ||
+            t.title!.toLowerCase().includes(needle) ||
+            (t.notes ?? "").toLowerCase().includes(needle),
+        )
+        .map((t): TaskMatch => {
+          const { children: _children, ...task } = toTask(t);
+          return { ...task, listId: l.id, listTitle: l.title };
+        });
+    }),
+  );
+  return perList.flat();
+}
+
+export interface NewTaskFields {
+  title: string;
+  notes?: string;
+  due?: string;
+  /** Make the new task a subtask of this task. */
+  parent?: string;
+  /** Place the new task directly after this sibling; omitted means first. */
+  previous?: string;
+}
+
+/**
+ * Creates a task in the given list. With no `previous` sibling specified the
+ * Google Tasks API places the new task at the very top of the list (or of the
+ * parent's subtasks).
+ */
+export async function createTask(
+  auth: OAuth2Client,
+  tasklistId: string,
+  fields: NewTaskFields,
+): Promise<Task> {
+  const res = await tasksApi(auth).tasks.insert({
+    tasklist: tasklistId,
+    parent: fields.parent,
+    previous: fields.previous,
+    requestBody: { title: fields.title, notes: fields.notes, due: fields.due },
+  });
+  return toTask(res.data);
+}
+
+export interface TaskPatch {
+  title?: string;
+  /** `null` clears the notes. */
+  notes?: string | null;
+  /** `null` clears the due date. */
+  due?: string | null;
+  status?: Task["status"];
+}
+
+export async function updateTask(
+  auth: OAuth2Client,
+  tasklistId: string,
+  taskId: string,
+  patch: TaskPatch,
+): Promise<Task> {
+  const requestBody: tasks_v1.Schema$Task = {};
+  if (patch.title !== undefined) requestBody.title = patch.title;
+  if (patch.notes !== undefined) requestBody.notes = patch.notes;
+  if (patch.due !== undefined) requestBody.due = patch.due;
+  if (patch.status !== undefined) {
+    requestBody.status = patch.status;
+    // Reopening a task requires clearing its completion timestamp.
+    if (patch.status === "needsAction") requestBody.completed = null;
+  }
+  const res = await tasksApi(auth).tasks.patch({ tasklist: tasklistId, task: taskId, requestBody });
+  return toTask(res.data);
+}
+
+export async function deleteTask(auth: OAuth2Client, tasklistId: string, taskId: string): Promise<void> {
+  await tasksApi(auth).tasks.delete({ tasklist: tasklistId, task: taskId });
+}
+
+export interface MoveTarget {
+  /** New parent task; omitted moves it to the top level. */
+  parent?: string;
+  /** Sibling to place it after; omitted places it first. */
+  previous?: string;
+  /** Move it to another list. */
+  destinationTasklist?: string;
+}
+
+export async function moveTask(
+  auth: OAuth2Client,
+  tasklistId: string,
+  taskId: string,
+  target: MoveTarget,
+): Promise<Task> {
+  const res = await tasksApi(auth).tasks.move({
+    tasklist: tasklistId,
+    task: taskId,
+    parent: target.parent,
+    previous: target.previous,
+    destinationTasklist: target.destinationTasklist,
+  });
+  return toTask(res.data);
+}
+
+/** Hides every completed task in the list (Google's "Delete all completed tasks"). */
+export async function clearCompletedTasks(auth: OAuth2Client, tasklistId: string): Promise<void> {
+  await tasksApi(auth).tasks.clear({ tasklist: tasklistId });
+}
+
+export interface TaskListInfo {
+  id: string;
+  title: string;
+  updated?: string;
+}
+
+function toTaskList(l: tasks_v1.Schema$TaskList): TaskListInfo {
+  return { id: l.id ?? "", title: l.title ?? "", updated: l.updated ?? undefined };
+}
+
+export async function createTaskList(auth: OAuth2Client, title: string): Promise<TaskListInfo> {
+  const res = await tasksApi(auth).tasklists.insert({ requestBody: { title } });
+  return toTaskList(res.data);
+}
+
+export async function renameTaskList(auth: OAuth2Client, tasklistId: string, title: string): Promise<TaskListInfo> {
+  const res = await tasksApi(auth).tasklists.patch({ tasklist: tasklistId, requestBody: { title } });
+  return toTaskList(res.data);
+}
+
+export async function deleteTaskList(auth: OAuth2Client, tasklistId: string): Promise<void> {
+  await tasksApi(auth).tasklists.delete({ tasklist: tasklistId });
 }
 
 export async function getGroupedTasks(

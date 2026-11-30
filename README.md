@@ -1,11 +1,11 @@
 # gtasks-mcp
 
-A small, read-only Google Tasks server for personal use. Built for a single user. Exposes the same data two ways:
+A small Google Tasks server for personal use. Built for a single user. Exposes the same data two ways:
 
 - **MCP server over HTTP/SSE** — for Claude Desktop / Claude Code as a remote MCP server.
 - **HTTP REST API** — for `curl` / scripts.
 
-Scope: only `https://www.googleapis.com/auth/tasks.readonly`. The server can't modify your tasks.
+Scope: `https://www.googleapis.com/auth/tasks`. The server can read and modify your tasks and lists. Over MCP, every write tool is annotated `destructiveHint: true` and its description tells the model to call it only when you explicitly ask.
 
 ## Authentication model
 
@@ -62,7 +62,7 @@ First boot prints the generated API key and the MCP URL **exactly once**:
 
 ### 5. Authorize with Google (one time)
 
-Open http://localhost:8787/auth/start in your browser, complete the consent screen ("See your Google Tasks"). You should see *✓ Authenticated*. A `tokens.json` file appears in the project directory; don't commit it.
+Open http://localhost:8787/auth/start in your browser, complete the consent screen ("Create, edit, organize, and delete all your tasks"). You should see *✓ Authenticated*. A `tokens.json` file appears in the project directory; don't commit it.
 
 That's it — from here on, the server self-refreshes its Google access token.
 
@@ -120,11 +120,25 @@ claude mcp add --transport sse gtasks "http://localhost:8787/mcp/$KEY/sse"
 
 Or wire it into Claude Desktop's MCP config with the same URL.
 
-Tools exposed:
+Read-only tools (`readOnlyHint: true`):
 
 - `list_tasks` — every task in every list, grouped (markdown + JSON).
 - `list_task_lists` — just the list metadata.
 - `get_tasks_in_list` — `{ list_id, include_completed? }`.
+- `get_task` — `{ list_id, task_id }`.
+- `search_tasks` — `{ query?, due_min?, due_max?, include_completed? }`. Text match on title/notes across all lists.
+
+Write tools (`destructiveHint: true`, only used when you ask):
+
+- `add_task` — `{ list_id, title, notes?, due?, parent?, previous? }`. Creates a task at the top of the list (or a subtask of `parent`).
+- `update_task` — `{ list_id, task_id, title?, notes?, due?, status? }`. Patches the given fields; `""` clears notes/due.
+- `complete_task` — `{ list_id, task_id }`.
+- `delete_task` — `{ list_id, task_id }`.
+- `move_task` — `{ list_id, task_id, parent?, previous?, destination_list_id? }`.
+- `clear_completed_tasks` — `{ list_id }`. Hides all completed tasks in the list.
+- `create_task_list` — `{ title }`.
+- `rename_task_list` — `{ list_id, title }`.
+- `delete_task_list` — `{ list_id }`. Deletes the list and all its tasks.
 
 Resources:
 

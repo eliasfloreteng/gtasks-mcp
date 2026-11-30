@@ -99,7 +99,7 @@ async function handleAuthCallback(url: URL, res: http.ServerResponse): Promise<v
       `<!doctype html><meta charset="utf-8"><title>gtasks-mcp</title>
 <body style="font-family:system-ui;padding:2rem;max-width:40rem">
 <h2>✓ Authenticated</h2>
-<p>The server now holds a refresh token for Google Tasks (read-only).</p>
+<p>The server now holds a refresh token for Google Tasks.</p>
 <p>You can close this tab.</p>
 </body>`,
       "text/html; charset=utf-8",
