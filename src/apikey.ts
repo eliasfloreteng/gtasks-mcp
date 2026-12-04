@@ -1,3 +1,5 @@
+// LEGACY: the API key is only the credential in the old secret MCP path
+// /mcp/<API_KEY>/sse. Delete this file with that path; see the README.
 import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -44,10 +46,4 @@ export function checkApiKey(candidate: string | undefined | null): boolean {
   const b = Buffer.from(expected);
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
-}
-
-export function extractKeyFromHeader(authHeader: string | undefined | null): string | null {
-  if (!authHeader) return null;
-  const m = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  return m ? m[1]!.trim() : null;
 }

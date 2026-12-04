@@ -1,6 +1,7 @@
 import http from "node:http";
 import { URL } from "node:url";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   exchangeCodeForTokens,
   generateAuthUrl,
@@ -8,7 +9,7 @@ import {
   loadStoredTokens,
   NotAuthenticatedError,
 } from "./auth.js";
-import { checkApiKey, extractKeyFromHeader, loadOrCreateApiKey } from "./apikey.js";
+import { checkApiKey, loadOrCreateApiKey } from "./apikey.js";
 import {
   formatGroupedTasksMarkdown,
   getGroupedTasks,
@@ -19,6 +20,7 @@ import { listBackups, startBackupSchedule } from "./backup.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
 
+// Sessions of the legacy secret-path SSE transport (see handleLegacySse).
 const transports = new Map<string, SSEServerTransport>();
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -39,13 +41,7 @@ function sendText(res: http.ServerResponse, status: number, body: string, conten
 }
 
 function unauthorized(res: http.ServerResponse): void {
-  sendJson(res, 401, { error: "unauthorized", hint: "Provide Authorization: Bearer <API_KEY> or ?key=<API_KEY>." });
-}
-
-function reqKey(url: URL, req: http.IncomingMessage): string | null {
-  const fromHeader = extractKeyFromHeader(req.headers["authorization"] as string | undefined);
-  if (fromHeader) return fromHeader;
-  return url.searchParams.get("key");
+  sendJson(res, 401, { error: "unauthorized" });
 }
 
 async function handleRestTasks(url: URL, res: http.ServerResponse): Promise<void> {
@@ -121,14 +117,32 @@ async function handleIndex(res: http.ServerResponse): Promise<void> {
 <p><b>Status:</b> ${status}.</p>
 <p><b>Last backup:</b> ${backup}</p>
 ${authed ? "" : `<p><a href="/auth/start">→ Authorize with Google</a> (one time).</p>`}
-<p>REST: <code>GET /tasks</code> &middot; <code>GET /lists</code> (Authorization: Bearer &lt;API_KEY&gt;)</p>
-<p>MCP (SSE): <code>http://localhost:${PORT}/mcp/&lt;API_KEY&gt;/sse</code></p>
-<p>The API key lives in <code>./.env</code>.</p>
+<p>MCP (Streamable HTTP): <code>/mcp</code></p>
+<p>REST: <code>GET /tasks</code> &middot; <code>GET /lists</code></p>
 </body>`;
   sendText(res, 200, body, "text/html; charset=utf-8");
 }
 
-async function handleSse(key: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+/**
+ * MCP over Streamable HTTP at /mcp, in stateless mode: every request gets a
+ * fresh server and transport, so there are no sessions to keep. The server
+ * has no auth of its own; the reverse proxy in front of it is the gate.
+ */
+async function handleMcp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const server = buildMcpServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on("close", () => {
+    void transport.close();
+    void server.close();
+  });
+  await server.connect(transport);
+  await transport.handleRequest(req, res);
+}
+
+// LEGACY: MCP over SSE at /mcp/<API_KEY>/sse, where the key in the path is the
+// credential. Kept only until the old claude.ai connector is replaced; see
+// "Removing the legacy secret path" in the README.
+async function handleLegacySse(key: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   if (!checkApiKey(key)) {
     unauthorized(res);
     return;
@@ -146,7 +160,7 @@ async function handleSse(key: string, req: http.IncomingMessage, res: http.Serve
   await server.connect(transport);
 }
 
-async function handleSseMessage(
+async function handleLegacySseMessage(
   key: string,
   url: URL,
   req: http.IncomingMessage,
@@ -175,6 +189,8 @@ async function router(req: http.IncomingMessage, res: http.ServerResponse): Prom
   const method = req.method ?? "GET";
 
   if (method === "GET" && pathname === "/") return handleIndex(res);
+  if (method === "GET" && pathname === "/health") return sendJson(res, 200, { ok: true });
+  if (pathname === "/mcp") return handleMcp(req, res);
   if (method === "GET" && pathname === "/auth/start") {
     res.writeHead(302, { location: generateAuthUrl() });
     res.end();
@@ -186,24 +202,21 @@ async function router(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (mcpMatch) {
     const [, rawKey, leaf] = mcpMatch;
     const key = decodeURIComponent(rawKey!);
-    if (leaf === "sse" && method === "GET") return handleSse(key, req, res);
-    if (leaf === "messages" && method === "POST") return handleSseMessage(key, url, req, res);
+    if (leaf === "sse" && method === "GET") return handleLegacySse(key, req, res);
+    if (leaf === "messages" && method === "POST") return handleLegacySseMessage(key, url, req, res);
     res.writeHead(405);
     res.end();
     return;
   }
 
-  if ((pathname === "/tasks" || pathname === "/lists") && method === "GET") {
-    if (!checkApiKey(reqKey(url, req))) return unauthorized(res);
-    if (pathname === "/tasks") return handleRestTasks(url, res);
-    return handleRestLists(res);
-  }
+  if (method === "GET" && pathname === "/tasks") return handleRestTasks(url, res);
+  if (method === "GET" && pathname === "/lists") return handleRestLists(res);
 
   sendJson(res, 404, { error: "not_found", path: pathname });
 }
 
 async function main(): Promise<void> {
-  const { key, generated } = await loadOrCreateApiKey();
+  const { generated } = await loadOrCreateApiKey();
   await loadStoredTokens().catch(() => false);
   startBackupSchedule();
 
@@ -219,16 +232,9 @@ async function main(): Promise<void> {
 
   server.listen(PORT, () => {
     console.log(`gtasks-mcp listening on http://localhost:${PORT}`);
+    console.log(`MCP (Streamable HTTP): http://localhost:${PORT}/mcp`);
     if (generated) {
-      console.log("┌── gtasks-mcp ──");
-      console.log("│ Generated server API key and saved to .env.");
-      console.log(`│   MCP (SSE):  http://localhost:${PORT}/mcp/${key}/sse`);
-      console.log(`│   REST:       Authorization: Bearer ${key}`);
-      console.log("│ The key lives in ./.env (gitignored). Don't commit it.");
-      console.log("└────");
-    } else {
-      console.log(`MCP URL:  http://localhost:${PORT}/mcp/<API_KEY>/sse`);
-      console.log("(API_KEY is in ./.env)");
+      console.log("Generated the legacy API key for /mcp/<API_KEY>/sse and saved it to .env.");
     }
     if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
       console.warn("⚠ GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not set in .env. Create an OAuth client first; see README.");

@@ -2,17 +2,17 @@
 
 A small Google Tasks server for personal use. Built for a single user. Exposes the same data two ways:
 
-- **MCP server over HTTP/SSE** — for Claude Desktop / Claude Code as a remote MCP server.
+- **MCP server over Streamable HTTP** at `/mcp` — for claude.ai and Claude Code as a remote MCP server.
 - **HTTP REST API** — for `curl` / scripts.
 
 Scope: `https://www.googleapis.com/auth/tasks`. The server can read and modify your tasks and lists. Over MCP, every write tool is annotated `destructiveHint: true` and its description tells the model to call it only when you explicitly ask.
 
 ## Authentication model
 
-There are **two separate credentials**:
-
 1. **Google OAuth** — you do this **once** in the browser. The resulting refresh token is stored in `./tokens.json` (gitignored) and the server silently refreshes access tokens forever afterwards.
-2. **Server API key** — a long-lived random secret generated on first run and stored in `./.env` (gitignored). All `/tasks`, `/lists`, and `/mcp/*` routes require it. Use it as `Authorization: Bearer <KEY>` (REST) or as a path segment (MCP URL).
+2. **Access to the server** — the server itself has no auth. In production it runs behind a reverse proxy that is the gate (see [Deployment](#deployment)). Don't expose it directly.
+
+A third, legacy credential still exists: the `API_KEY` in `./.env`, used only by the old secret-path SSE endpoint. See [Removing the legacy secret path](#removing-the-legacy-secret-path).
 
 ## One-time setup
 
@@ -41,24 +41,13 @@ cp .env.example .env
 # edit .env, fill in GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET
 ```
 
-Leave `API_KEY` blank — it's generated on first boot and appended to `.env`.
-
 ### 4. Start the server
 
 ```sh
 bun run dev
 ```
 
-First boot prints the generated API key and the MCP URL **exactly once**:
-
-```
-┌── gtasks-mcp ──
-│ Generated server API key and saved to .env.
-│   MCP (SSE):  http://localhost:8787/mcp/<KEY>/sse
-│   REST:       Authorization: Bearer <KEY>
-│ The key lives in ./.env (gitignored). Don't commit it.
-└────
-```
+The MCP endpoint is `http://localhost:8787/mcp`.
 
 ### 5. Authorize with Google (one time)
 
@@ -69,22 +58,20 @@ That's it — from here on, the server self-refreshes its Google access token.
 ## Using the REST API
 
 ```sh
-KEY=$(grep '^API_KEY=' .env | cut -d= -f2)
-
 # Grouped JSON: one entry per task list, tasks nested by parent
-curl -H "Authorization: Bearer $KEY" http://localhost:8787/tasks | jq
+curl http://localhost:8787/tasks | jq
 
 # Same thing rendered as markdown
-curl -H "Authorization: Bearer $KEY" 'http://localhost:8787/tasks?format=markdown'
+curl 'http://localhost:8787/tasks?format=markdown'
 
 # Include completed tasks
-curl -H "Authorization: Bearer $KEY" 'http://localhost:8787/tasks?include_completed=true' | jq
+curl 'http://localhost:8787/tasks?include_completed=true' | jq
 
 # Just the task-list metadata
-curl -H "Authorization: Bearer $KEY" http://localhost:8787/lists | jq
+curl http://localhost:8787/lists | jq
 ```
 
-For one-off `curl`-ing you can also pass the key as `?key=$KEY`.
+Against the deployed server, send an mcp-auth token: `curl -H "Authorization: Bearer <token>" https://gtasks.eliasf.se/lists`.
 
 ### Response shape
 
@@ -111,14 +98,11 @@ For one-off `curl`-ing you can also pass the key as `?key=$KEY`.
 
 ## Using the MCP server
 
-Add it as a remote MCP server in Claude Code:
+The endpoint is `/mcp` (Streamable HTTP, stateless). The deployed one is `https://gtasks.eliasf.se/mcp`: in claude.ai and Claude Code it comes as the `google-tasks` plugin of the `elias` marketplace. Locally:
 
 ```sh
-KEY=$(grep '^API_KEY=' .env | cut -d= -f2)
-claude mcp add --transport sse gtasks "http://localhost:8787/mcp/$KEY/sse"
+claude mcp add --transport http gtasks http://localhost:8787/mcp
 ```
-
-Or wire it into Claude Desktop's MCP config with the same URL.
 
 Read-only tools (`readOnlyHint: true`):
 
@@ -158,16 +142,38 @@ Configure it in `.env`:
 - `BACKUP_KEEP` (default `30`)
 - `BACKUP_DIR` (default `./backups`)
 
+## Deployment
+
+Runs on elias-pi-01 as the stack `/opt/stacks/gtasks-mcp` and redeploys on every push to `main`. Traefik routing lives in the host-only `compose.override.yaml` (gitignored), on `gtasks.eliasf.se`:
+
+| Router           | Matches                                | Gate                                                    |
+| ---------------- | -------------------------------------- | ------------------------------------------------------- |
+| `gtasks`         | everything else (`/mcp`, REST)         | `mcp-auth@file`: shared OAuth server (`auth.eliasf.se`) |
+| `gtasks-oauth`   | `/.well-known/oauth-*`                 | none; served by mcp-auth                                |
+| `gtasks-private` | `/` and `/auth/*` (Google OAuth flow)  | `tailnet-only@file` (+ split-DNS lines for the host)    |
+| `gtasks-legacy`  | `/mcp/<API_KEY>/(sse\|messages)`       | the app's `API_KEY`; temporary, see below               |
+
+mcp-auth accepts claude.ai OAuth tokens and Claude Code device tokens. Uptime Kuma checks `http://gtasks:8787/health` over the docker network.
+
+## Removing the legacy secret path
+
+Until the old claude.ai custom connector ("Google Tasks", URL `https://gtasks.eliasf.se/mcp/<API_KEY>/sse`) is replaced by the `google-tasks` marketplace plugin, that URL keeps working. Once nothing uses it:
+
+1. In `compose.override.yaml` on the pi, delete the four `gtasks-legacy` labels and its line in the header comment, then `docker compose up -d`.
+2. In `src/index.ts`, delete `handleLegacySse`, `handleLegacySseMessage`, the `transports` map, the `/mcp/<key>/...` branch in `router`, `unauthorized`, the `SSEServerTransport` import and the `loadOrCreateApiKey()` call in `main`.
+3. Delete `src/apikey.ts`, the `API_KEY` lines in `.env.example` and `.env`, and this section and the legacy mentions above.
+4. Check that `https://gtasks.eliasf.se/mcp/<old key>/sse` now answers 401 (from mcp-auth), commit and push.
+
 ## Files in this repo
 
 | Path             | Tracked? | Purpose                              |
 | ---------------- | -------- | ------------------------------------ |
 | `src/`           | yes      | Source code                          |
 | `.env.example`   | yes      | Template                             |
-| `.env`           | **no**   | Your `GOOGLE_*` + `API_KEY`          |
+| `.env`           | **no**   | Your `GOOGLE_*` (+ legacy `API_KEY`) |
 | `tokens.json`    | **no**   | Google refresh token (mode 0600)     |
 | `backups/`       | **no**   | Daily JSON snapshots of your tasks   |
 
 ## Revoking access
 
-To fully disconnect: delete `tokens.json`, then revoke the app at https://myaccount.google.com/permissions. To rotate the server API key: delete the `API_KEY=` line from `.env` and restart — a new key is generated and the old MCP URL stops working.
+To fully disconnect: delete `tokens.json`, then revoke the app at https://myaccount.google.com/permissions. To rotate the legacy API key: delete the `API_KEY=` line from `.env` and restart — a new key is generated and the old secret MCP URL stops working.
